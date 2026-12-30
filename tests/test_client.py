@@ -40,7 +40,8 @@ async def main() -> None:
             print("tools:", tools)
             for expected in ("generate_voiceover", "render_hyperframes",
                              "transcribe_subtitles", "run_ffmpeg",
-                             "generate_talking_avatar"):
+                             "generate_talking_avatar",
+                             "generate_body_movement"):
                 assert expected in tools, f"missing tool {expected}"
 
             result = await session.call_tool("run_ffmpeg", {

@@ -50,6 +50,20 @@ RUN git clone --depth 1 https://github.com/OpenTalker/SadTalker /opt/SadTalker \
     && cd /opt/SadTalker && bash scripts/download_models.sh \
     || echo "WARN: SadTalker install failed; avatar tool will report it"
 
+# Body-movement engines: code only, NO weights (MimicMotion checkpoint +
+# SVD base and Wan2.1 I2V 14B are multi-GB and need a GPU host). Mount
+# weights at /opt/MimicMotion/models and /opt/Wan2.1/Wan2.1-I2V-14B-480P
+# (or set the env vars); /health reports readiness. Best-effort clones.
+ENV MIMICMOTION_DIR=/opt/MimicMotion \
+    MIMICMOTION_PYTHON=/opt/mimicmotion-venv/bin/python \
+    WAN_DIR=/opt/Wan2.1 \
+    WAN_PYTHON=/opt/wan-venv/bin/python \
+    WAN_CKPT_DIR=/opt/Wan2.1/Wan2.1-I2V-14B-480P
+RUN git clone --depth 1 https://github.com/Tencent/MimicMotion /opt/MimicMotion \
+    || echo "WARN: MimicMotion clone failed; body-movement tool will report it"
+RUN git clone --depth 1 https://github.com/Wan-Video/Wan2.1 /opt/Wan2.1 \
+    || echo "WARN: Wan2.1 clone failed; body-movement tool will report it"
+
 COPY server.py .
 COPY tests/ tests/
 

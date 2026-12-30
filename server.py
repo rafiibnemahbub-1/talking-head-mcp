@@ -7,6 +7,10 @@ Tools:
   - run_ffmpeg           FFmpeg with an argument list (no shell) -> file in /files
   - generate_talking_avatar  MuseTalk (GPU) / SadTalker (CPU/GPU) talking
                              head: portrait + audio-or-text -> MP4 in /files
+  - generate_body_movement   Full-body movement: MimicMotion (photo +
+                             pose/driving video) or Wan2.1 I2V (photo +
+                             prompt) -> MP4 in /files. GPU-only in
+                             practice; see the tool docstring for limits.
 
 Transport: Streamable HTTP, stateless, endpoint /mcp on port 7860.
 Downloads: GET /files/{filename} serves files produced by the tools,
@@ -477,6 +481,217 @@ async def generate_talking_avatar(
         lang_code, engine, size, enhancer, still, output_filename)
 
 
+# ---------------------------------------------------------- Body movement
+# Full-body movement, two free/open-source engines:
+#   mimicmotion  Tencent MimicMotion: reference photo + pose/driving video
+#                -> the person in the photo performs that movement.
+#                Upstream validated on NVIDIA GPUs; 72-frame model needs
+#                ~16 GB VRAM (16-frame U-Net min ~8 GB, VAE decode wants
+#                16 GB). Not practical on CPU.
+#   wan_i2v      Wan2.1 image-to-video 14B: photo + text prompt describing
+#                the movement -> short clip (81 frames, ~5 s). 480P peak
+#                ~16-18 GB VRAM, 720P ~24 GB. Not practical on CPU.
+# Neither engine's weights are bundled in the Docker image (multi-GB);
+# mount checkouts + weights and point the env vars at them. Device is
+# auto-detected; without a CUDA GPU the tool fails with an honest error
+# instead of pretending (set BODY_MOVEMENT_ALLOW_CPU=1 to attempt anyway).
+MIMICMOTION_DIR = Path(os.environ.get("MIMICMOTION_DIR", "/opt/MimicMotion"))
+MIMICMOTION_PYTHON = os.environ.get(
+    "MIMICMOTION_PYTHON", "/opt/mimicmotion-venv/bin/python")
+MIMICMOTION_CKPT = os.environ.get(
+    "MIMICMOTION_CKPT", "models/MimicMotion_1-1.pth")
+MIMICMOTION_BASE_MODEL = os.environ.get(
+    "MIMICMOTION_BASE_MODEL",
+    "stabilityai/stable-video-diffusion-img2vid-xt-1-1")
+WAN_DIR = Path(os.environ.get("WAN_DIR", "/opt/Wan2.1"))
+WAN_PYTHON = os.environ.get("WAN_PYTHON", "/opt/wan-venv/bin/python")
+WAN_CKPT_DIR = Path(os.environ.get(
+    "WAN_CKPT_DIR", "/opt/Wan2.1/Wan2.1-I2V-14B-480P"))
+BODY_MOVEMENT_ALLOW_CPU = os.environ.get(
+    "BODY_MOVEMENT_ALLOW_CPU", "").lower() in ("1", "true", "yes")
+
+
+def _mimicmotion_ready() -> bool:
+    ckpt = Path(MIMICMOTION_CKPT)
+    if not ckpt.is_absolute():
+        ckpt = MIMICMOTION_DIR / ckpt
+    return (MIMICMOTION_DIR / "inference.py").is_file() and ckpt.is_file()
+
+
+def _wan_ready() -> bool:
+    return ((WAN_DIR / "generate.py").is_file()
+            and WAN_CKPT_DIR.is_dir()
+            and any(WAN_CKPT_DIR.iterdir()))
+
+
+def _require_gpu(engine: str, device: str, vram_note: str) -> None:
+    if device != "cuda" and not BODY_MOVEMENT_ALLOW_CPU:
+        raise RuntimeError(
+            f"{engine} needs an NVIDIA CUDA GPU ({vram_note}); this host "
+            "reports CPU only, so body movement cannot run here. Run the "
+            "server on a GPU host with the engine weights mounted, or set "
+            "BODY_MOVEMENT_ALLOW_CPU=1 to attempt a CPU run anyway "
+            "(upstream does not validate CPU; expect hours or failure).")
+
+
+def _run_mimicmotion(image: Path, pose_video: Path, num_frames: int,
+                     resolution: int, fps: int, steps: int, seed: int,
+                     guidance_scale: float) -> Path:
+    if not _mimicmotion_ready():
+        raise RuntimeError(
+            f"MimicMotion not installed at {MIMICMOTION_DIR} (needs "
+            "inference.py plus checkpoint "
+            f"{MIMICMOTION_CKPT}). Clone "
+            "https://github.com/Tencent/MimicMotion, create its conda/venv "
+            "environment, download DWPose models + MimicMotion_1-1.pth "
+            "into models/, and set MIMICMOTION_DIR / MIMICMOTION_PYTHON.")
+    python = MIMICMOTION_PYTHON if Path(MIMICMOTION_PYTHON).exists() \
+        else "python3"
+    work = FILES_DIR / f"mimicmotion-{uuid.uuid4().hex[:8]}"
+    work.mkdir(parents=True)
+    config = work / "task.yaml"
+    config.write_text(
+        f'base_model_path: "{MIMICMOTION_BASE_MODEL}"\n'
+        f'ckpt_path: "{MIMICMOTION_CKPT}"\n'
+        "test_case:\n"
+        f'  - ref_video_path: "{pose_video}"\n'
+        f'    ref_image_path: "{image}"\n'
+        f"    num_frames: {num_frames}\n"
+        f"    resolution: {resolution}\n"
+        "    frames_overlap: 6\n"
+        f"    num_inference_steps: {steps}\n"
+        "    noise_aug_strength: 0\n"
+        f"    guidance_scale: {guidance_scale}\n"
+        "    sample_stride: 2\n"
+        f"    fps: {fps}\n"
+        f"    seed: {seed}\n", encoding="utf-8")
+    env = dict(os.environ)
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:256")
+    proc = subprocess.run(
+        [python, "inference.py", "--inference_config", str(config),
+         "--output_dir", str(work)],
+        capture_output=True, text=True, timeout=7200,
+        cwd=str(MIMICMOTION_DIR), env=env)
+    out = _newest_mp4(work)
+    if proc.returncode != 0 or out is None:
+        raise RuntimeError(
+            f"MimicMotion failed:\n{(proc.stderr or proc.stdout or '')[-3000:]}")
+    return out
+
+
+def _run_wan_i2v(image: Path, prompt: str, size: str, frame_num: int,
+                 sample_steps: int, seed: int) -> Path:
+    if not _wan_ready():
+        raise RuntimeError(
+            f"Wan2.1 I2V not installed (needs {WAN_DIR}/generate.py plus "
+            f"weights in {WAN_CKPT_DIR}). Clone "
+            "https://github.com/Wan-Video/Wan2.1, download "
+            "Wan-AI/Wan2.1-I2V-14B-480P (or -720P) weights, and set "
+            "WAN_DIR / WAN_PYTHON / WAN_CKPT_DIR.")
+    python = WAN_PYTHON if Path(WAN_PYTHON).exists() else "python3"
+    out = FILES_DIR / f"wan-{uuid.uuid4().hex[:8]}.mp4"
+    cmd = [python, "generate.py", "--task", "i2v-14B", "--size", size,
+           "--ckpt_dir", str(WAN_CKPT_DIR), "--image", str(image),
+           "--prompt", prompt, "--frame_num", str(frame_num),
+           "--sample_steps", str(sample_steps), "--base_seed", str(seed),
+           "--offload_model", "True", "--t5_cpu",
+           "--save_file", str(out)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=7200,
+                          cwd=str(WAN_DIR))
+    if proc.returncode != 0 or not out.is_file():
+        raise RuntimeError(
+            f"Wan I2V failed:\n{(proc.stderr or proc.stdout or '')[-3000:]}")
+    return out
+
+
+def _generate_body_movement(image_source: str, pose_video_source: str | None,
+                            prompt: str | None, engine: str,
+                            num_frames: int, resolution: int, fps: int,
+                            steps: int, seed: int, guidance_scale: float,
+                            size: str,
+                            output_filename: str | None) -> dict:
+    if not pose_video_source and not prompt:
+        raise ValueError(
+            "pass pose_video_source (MimicMotion: copy this movement) "
+            "and/or prompt (Wan I2V: describe the movement)")
+    image = _resolve_media(image_source, ".png")
+    device = _device()
+    chosen = engine
+    if chosen == "auto":
+        if pose_video_source and _mimicmotion_ready():
+            chosen = "mimicmotion"
+        elif prompt and _wan_ready():
+            chosen = "wan_i2v"
+        elif pose_video_source:
+            chosen = "mimicmotion"
+        else:
+            chosen = "wan_i2v"
+    if chosen == "mimicmotion":
+        if not pose_video_source:
+            raise ValueError(
+                "mimicmotion needs pose_video_source: a video of the "
+                "movement to copy (full body visible works best)")
+        _require_gpu("MimicMotion", device,
+                     "~16 GB VRAM for the 72-frame model")
+        pose_video = _resolve_media(pose_video_source, ".mp4")
+        produced = _run_mimicmotion(image, pose_video, num_frames,
+                                    resolution, fps, steps, seed,
+                                    guidance_scale)
+    elif chosen == "wan_i2v":
+        if not prompt:
+            raise ValueError(
+                "wan_i2v needs prompt: describe the body movement, "
+                "e.g. 'the man walks forward and waves'")
+        _require_gpu("Wan2.1 I2V 14B", device,
+                     "~16-18 GB VRAM at 480P, ~24 GB at 720P")
+        produced = _run_wan_i2v(image, prompt, size, num_frames, steps, seed)
+    else:
+        raise ValueError("engine must be 'auto', 'mimicmotion' or 'wan_i2v'")
+    out = FILES_DIR / safe_filename(output_filename, "body-movement", ".mp4")
+    shutil.copyfile(produced, out)
+    return result_for(out, engine=chosen, device=device)
+
+
+@mcp.tool()
+async def generate_body_movement(
+        image_source: str, pose_video_source: str | None = None,
+        prompt: str | None = None, engine: str = "auto",
+        num_frames: int = 72, resolution: int = 576, fps: int = 15,
+        steps: int = 25, seed: int = 42, guidance_scale: float = 2.0,
+        size: str = "832*480",
+        output_filename: str | None = None) -> dict:
+    """Animate full-body movement from a photo. GPU required in practice.
+
+    Two free/open-source engines (weights not bundled; mount them and set
+    the MIMICMOTION_* / WAN_* env vars — /health reports readiness):
+    - 'mimicmotion': photo + pose_video_source (a video of someone doing
+      the movement) -> the person in the photo copies it. Best for exact
+      walking/dancing/action. Needs ~16 GB VRAM (72 frames, 576x1024).
+    - 'wan_i2v': photo + prompt describing the movement -> short AI clip
+      (~81 frames / 5 s at size '832*480'; '1280*720' needs 720P weights
+      and ~24 GB VRAM). Movement is invented by the model, not copied,
+      and face/identity can drift.
+    engine 'auto' picks MimicMotion when a pose video is given and it is
+    installed, else Wan I2V when a prompt is given and it is installed.
+    On a CPU-only host this returns an honest error (no fake movement);
+    it does not make long movies in one call — stitch clips with
+    run_ffmpeg. image/pose sources: /files filename or https:// URL.
+    Returns a /files download path for the MP4.
+    """
+    if engine not in ("auto", "mimicmotion", "wan_i2v"):
+        raise ValueError("engine must be 'auto', 'mimicmotion' or 'wan_i2v'")
+    if not 16 <= num_frames <= 241:
+        raise ValueError("num_frames must be between 16 and 241")
+    if resolution not in (384, 512, 576, 768):
+        raise ValueError("resolution must be 384, 512, 576 or 768")
+    if not re.fullmatch(r"\d{3,4}\*\d{3,4}", size):
+        raise ValueError("size must look like '832*480' or '1280*720'")
+    return await asyncio.to_thread(
+        _generate_body_movement, image_source, pose_video_source, prompt,
+        engine, num_frames, resolution, fps, steps, seed, guidance_scale,
+        size, output_filename)
+
+
 # ------------------------------------------------------------ HTTP download
 @mcp.custom_route("/files/{filename}", methods=["GET"])
 async def download_file(request: Request):
@@ -522,10 +737,13 @@ async def health(request: Request):
         "mcp_endpoint": "/mcp",
         "tools": ["generate_voiceover", "render_hyperframes",
                   "transcribe_subtitles", "run_ffmpeg",
-                  "generate_talking_avatar"],
+                  "generate_talking_avatar", "generate_body_movement"],
         "device": _device(),
         "sadtalker_installed": (SADTALKER_DIR / "inference.py").is_file(),
         "musetalk_installed": (MUSETALK_DIR / "scripts" / "inference.py").is_file(),
+        "mimicmotion_installed": _mimicmotion_ready(),
+        "wan_i2v_installed": _wan_ready(),
+        "body_movement_requires_gpu": not BODY_MOVEMENT_ALLOW_CPU,
         "auth_required": bool(API_KEY),
         "time": int(time.time()),
     })
