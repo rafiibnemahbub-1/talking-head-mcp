@@ -1,7 +1,9 @@
 """Universal remote MCP server.
 
 Tools:
-  - generate_voiceover   Kokoro TTS -> WAV in /files
+  - generate_voiceover   Kokoro TTS / edge-tts Bangla (bn-BD) -> WAV
+  - create_video_from_images  Uploaded/URL images -> Ken Burns zoom/pan
+                             + crossfade + captions + audio -> MP4
   - render_hyperframes   HyperFrames CLI (HTML composition) -> MP4 in /files
   - transcribe_subtitles OpenAI Whisper (base) -> text + SRT in /files
   - run_ffmpeg           FFmpeg with an argument list (no shell) -> file in /files
@@ -112,8 +114,87 @@ def _kokoro_pipeline(lang_code: str):
         return _kokoro_pipelines[lang_code]
 
 
+BANGLA_VOICES = {
+    "bn-BD-NabanitaNeural": "bn-BD-NabanitaNeural",  # female, Bangladesh
+    "bn-BD-PradeepNeural": "bn-BD-PradeepNeural",    # male, Bangladesh
+    "bn-IN-TanishaaNeural": "bn-IN-TanishaaNeural",  # female, India
+    "bn-IN-BashkarNeural": "bn-IN-BashkarNeural",    # male, India
+    "nabanita": "bn-BD-NabanitaNeural",
+    "pradeep": "bn-BD-PradeepNeural",
+    "female": "bn-BD-NabanitaNeural",
+    "male": "bn-BD-PradeepNeural",
+}
+_BANGLA_RE = re.compile(r"[\u0980-\u09FF]")
+
+
+def _is_bangla(text: str, voice: str, lang_code: str,
+               language: str | None) -> bool:
+    if language and language.lower().startswith(("bn", "bangla", "bengali")):
+        return True
+    if lang_code and lang_code.lower().startswith(("bn", "bangla", "bengali")):
+        return True
+    if voice in BANGLA_VOICES or voice.lower().startswith("bn-"):
+        return True
+    # Auto-detect: any Bangla script in the text (Kokoro cannot speak it)
+    return bool(_BANGLA_RE.search(text))
+
+
+def _generate_voiceover_edge(text: str, voice: str, speed: float,
+                             output_filename: str | None) -> dict:
+    """Bangla (and any edge-tts voice) via free Microsoft neural TTS."""
+    import edge_tts
+
+    edge_voice = BANGLA_VOICES.get(voice, voice)
+    if edge_voice in ("af_heart", "am_adam", "bf_emma"):
+        edge_voice = "bn-BD-NabanitaNeural"
+    rate = f"{int(round((speed - 1.0) * 100)):+d}%"
+    mp3 = FILES_DIR / f"edge-{uuid.uuid4().hex[:8]}.mp3"
+
+    proxy = (os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")
+             or os.environ.get("http_proxy") or None)
+
+    async def _speak() -> None:
+        cafile = os.environ.get("SSL_CERT_FILE")
+        if cafile and Path(cafile).exists():
+            # edge-tts hardcodes a certifi SSL context, ignoring
+            # SSL_CERT_FILE (breaks behind TLS-intercepting proxies).
+            import ssl
+
+            import edge_tts.communicate as _comm
+
+            _comm.SSL_CTX = ssl.create_default_context(cafile=cafile)
+        await edge_tts.Communicate(
+            text, edge_voice, rate=rate, proxy=proxy).save(str(mp3))
+
+    asyncio.run(_speak())
+    if not mp3.is_file() or mp3.stat().st_size == 0:
+        raise RuntimeError("edge-tts produced no audio (network/voice?)")
+    out = FILES_DIR / safe_filename(output_filename, "voiceover-bangla", ".wav")
+    proc = subprocess.run(
+        ["ffmpeg", "-y", "-i", str(mp3), "-ar", "24000", "-ac", "1", str(out)],
+        capture_output=True, text=True, timeout=300)
+    mp3.unlink(missing_ok=True)
+    if proc.returncode != 0 or not out.is_file():
+        raise RuntimeError(f"ffmpeg wav conversion failed:\n{(proc.stderr or '')[-2000:]}")
+    dur = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "csv=p=0", str(out)], capture_output=True, text=True)
+    try:
+        seconds = round(float(dur.stdout.strip()), 2)
+    except ValueError:
+        seconds = None
+    return result_for(out, voice=edge_voice, lang_code="bn",
+                      language="bn-BD", engine="edge-tts",
+                      duration_seconds=seconds)
+
+
 def _generate_voiceover(text: str, voice: str, lang_code: str, speed: float,
-                        output_filename: str | None) -> dict:
+                        output_filename: str | None,
+                        language: str | None = None,
+                        engine: str = "auto") -> dict:
+    if engine == "edge-tts" or (engine == "auto"
+                                and _is_bangla(text, voice, lang_code, language)):
+        return _generate_voiceover_edge(text, voice, speed, output_filename)
     import numpy as np
     import soundfile as sf
 
@@ -126,27 +207,38 @@ def _generate_voiceover(text: str, voice: str, lang_code: str, speed: float,
     audio = np.concatenate(chunks)
     out = FILES_DIR / safe_filename(output_filename, "voiceover", ".wav")
     sf.write(str(out), audio, 24000)
-    return result_for(out, voice=voice, lang_code=lang_code,
+    return result_for(out, voice=voice, lang_code=lang_code, engine="kokoro",
                       duration_seconds=round(len(audio) / 24000, 2))
 
 
 @mcp.tool()
 async def generate_voiceover(text: str, voice: str = "af_heart",
                              lang_code: str = "a", speed: float = 1.0,
-                             output_filename: str | None = None) -> dict:
-    """Generate a voiceover WAV with Kokoro TTS.
+                             output_filename: str | None = None,
+                             language: str | None = None,
+                             engine: str = "auto") -> dict:
+    """Generate a voiceover WAV. Bangla IS supported.
 
-    lang_code: 'a' American English, 'b' British English, 'e' Spanish,
-    'f' French, 'h' Hindi, 'i' Italian, 'j' Japanese, 'p' Portuguese,
-    'z' Mandarin. Voice must match the language (e.g. af_heart, am_adam
-    for 'a'; bf_emma for 'b'). Returns a /files download path.
+    Bangla: pass Bangla text (auto-detected), or language='bn-BD', or
+    lang_code='bn'. Uses free edge-tts neural voices:
+    'bn-BD-NabanitaNeural' (female, default), 'bn-BD-PradeepNeural'
+    (male), 'bn-IN-TanishaaNeural', 'bn-IN-BashkarNeural'
+    (aliases: nabanita/pradeep/female/male).
+    Other languages use Kokoro: lang_code 'a' American English,
+    'b' British, 'e' Spanish, 'f' French, 'h' Hindi, 'i' Italian,
+    'j' Japanese, 'p' Portuguese, 'z' Mandarin; voice must match
+    (e.g. af_heart for 'a'). engine: 'auto'|'kokoro'|'edge-tts'.
+    Returns a /files download path.
     """
     if not text.strip():
         raise ValueError("text must not be empty")
     if len(text) > 20000:
         raise ValueError("text too long (max 20000 characters per call)")
+    if engine not in ("auto", "kokoro", "edge-tts"):
+        raise ValueError("engine must be 'auto', 'kokoro' or 'edge-tts'")
     return await asyncio.to_thread(
-        _generate_voiceover, text, voice, lang_code, speed, output_filename)
+        _generate_voiceover, text, voice, lang_code, speed, output_filename,
+        language, engine)
 
 
 # ------------------------------------------------------------- HyperFrames
@@ -692,6 +784,158 @@ async def generate_body_movement(
         size, output_filename)
 
 
+# ------------------------------------------- Images -> animated video
+def _caption_font() -> str | None:
+    for cand in (
+            "/usr/share/fonts/truetype/noto/NotoSansBengali-Bold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSerifBengali-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"):
+        if Path(cand).exists():
+            return cand
+    return None
+
+
+def _media_duration(path: Path) -> float | None:
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "csv=p=0", str(path)], capture_output=True, text=True)
+    try:
+        return float(proc.stdout.strip())
+    except ValueError:
+        return None
+
+
+def _create_video_from_images(images: list[str], seconds_per_image: float,
+                              width: int, height: int, fps: int,
+                              transition_seconds: float, zoom: bool,
+                              captions: list[str] | None,
+                              audio_source: str | None,
+                              voiceover_text: str | None, voice: str,
+                              output_filename: str | None) -> dict:
+    import textwrap
+
+    paths = [_resolve_media(src, ".png") for src in images]
+    audio: Path | None = None
+    if voiceover_text:
+        spoken = _generate_voiceover(voiceover_text, voice, "bn", 1.0, None)
+        audio = FILES_DIR / spoken["filename"]
+        total_audio = _media_duration(audio)
+        if total_audio:  # fit scenes to the narration
+            seconds_per_image = max(
+                seconds_per_image,
+                (total_audio + transition_seconds * (len(paths) - 1))
+                / len(paths))
+    elif audio_source:
+        audio = _resolve_media(audio_source, ".mp3")
+
+    dur = seconds_per_image
+    frames = max(1, int(round(dur * fps)))
+    cmd: list[str] = ["ffmpeg", "-y"]
+    for p in paths:
+        cmd += ["-loop", "1", "-framerate", str(fps), "-t", f"{dur:.3f}",
+                "-i", str(p)]
+    if audio:
+        cmd += ["-i", str(audio)]
+
+    filters: list[str] = []
+    font = _caption_font()
+    for i in range(len(paths)):
+        # Cover-crop at 2x, then Ken Burns zoom (alternate in/out).
+        chain = (f"[{i}:v]scale={width * 2}:{height * 2}:"
+                 f"force_original_aspect_ratio=increase,"
+                 f"crop={width * 2}:{height * 2}")
+        if zoom:
+            if i % 2 == 0:
+                z = f"1+0.18*on/{frames}"
+            else:
+                z = f"1.18-0.18*on/{frames}"
+            chain += (f",zoompan=z='{z}':x='iw/2-(iw/zoom/2)':"
+                      f"y='ih/2-(ih/zoom/2)':d=1:s={width}x{height}:fps={fps}")
+        else:
+            chain += f",scale={width}:{height}"
+        chain += f",setsar=1,format=yuv420p"
+        caption = captions[i].strip() if captions and i < len(captions) else ""
+        if caption:
+            wrapped = "\n".join(textwrap.wrap(caption, width=30) or [caption])
+            cap_file = FILES_DIR / f"caption-{uuid.uuid4().hex[:8]}.txt"
+            cap_file.write_text(wrapped, encoding="utf-8")
+            font_arg = f"fontfile={font}:" if font else ""
+            chain += (f",drawtext={font_arg}textfile={cap_file}:text_shaping=1:"
+                      f"fontsize={max(28, width // 24)}:fontcolor=white:"
+                      f"box=1:boxcolor=black@0.55:boxborderw=18:"
+                      f"line_spacing=10:x=(w-text_w)/2:y=h*0.80")
+        chain += f"[v{i}]"
+        filters.append(chain)
+
+    total = dur * len(paths) - transition_seconds * (len(paths) - 1)
+    if len(paths) == 1:
+        filters.append("[v0]null[vout]")
+    elif transition_seconds > 0:
+        prev, offset = "v0", dur - transition_seconds
+        for i in range(1, len(paths)):
+            label = "vout" if i == len(paths) - 1 else f"x{i}"
+            filters.append(
+                f"[{prev}][v{i}]xfade=transition=fade:"
+                f"duration={transition_seconds:.3f}:offset={offset:.3f}[{label}]")
+            prev, offset = label, offset + dur - transition_seconds
+    else:
+        joined = "".join(f"[v{i}]" for i in range(len(paths)))
+        filters.append(f"{joined}concat=n={len(paths)}:v=1:a=0[vout]")
+
+    out = FILES_DIR / safe_filename(output_filename, "images-video", ".mp4")
+    cmd += ["-filter_complex", ";".join(filters), "-map", "[vout]"]
+    if audio:
+        cmd += ["-map", f"{len(paths)}:a", "-c:a", "aac", "-b:a", "160k",
+                "-af", f"apad,atrim=0:{total:.3f}"]
+    cmd += ["-t", f"{total:.3f}", "-r", str(fps), "-c:v", "libx264",
+            "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart", str(out)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    if proc.returncode != 0 or not out.is_file():
+        raise RuntimeError(
+            f"image video stitching failed:\n{(proc.stderr or '')[-3000:]}")
+    return result_for(out, images=len(paths), width=width, height=height,
+                      duration_seconds=round(_media_duration(out) or total, 2),
+                      audio=bool(audio), captions=bool(captions))
+
+
+@mcp.tool()
+async def create_video_from_images(
+        images: list[str], seconds_per_image: float = 5.0,
+        width: int = 1080, height: int = 1920, fps: int = 30,
+        transition_seconds: float = 0.7, zoom: bool = True,
+        captions: list[str] | None = None,
+        audio_source: str | None = None,
+        voiceover_text: str | None = None, voice: str = "bn-BD-NabanitaNeural",
+        output_filename: str | None = None) -> dict:
+    """Animate and stitch images into one MP4 (Ken Burns + crossfade).
+
+    images: 1-30 items, each a /files filename (upload first via
+    POST /upload) or a public https:// image URL — e.g. 4 scenes at
+    seconds_per_image=15 gives a ~60s vertical video.
+    captions: optional per-image text burned in (Bangla supported,
+    Noto Sans Bengali font). Sound: pass audio_source (/files name or
+    https URL) OR voiceover_text — Bangla text is spoken automatically
+    with a bn-BD neural voice and scenes stretch to fit the narration.
+    Default 1080x1920 (vertical); use 1920x1080 for landscape.
+    Returns a /files download path for the MP4.
+    """
+    if not 1 <= len(images) <= 30:
+        raise ValueError("images must contain 1-30 items")
+    if not 1 <= seconds_per_image <= 60:
+        raise ValueError("seconds_per_image must be 1-60")
+    if width % 2 or height % 2 or not (240 <= width <= 3840) \
+            or not (240 <= height <= 3840):
+        raise ValueError("width/height must be even, 240-3840")
+    if not 0 <= transition_seconds < seconds_per_image:
+        raise ValueError("transition_seconds must be < seconds_per_image")
+    return await asyncio.to_thread(
+        _create_video_from_images, images, seconds_per_image, width, height,
+        fps, transition_seconds, zoom, captions, audio_source,
+        voiceover_text, voice, output_filename)
+
+
 # ------------------------------------------------------------ HTTP download
 @mcp.custom_route("/files/{filename}", methods=["GET"])
 async def download_file(request: Request):
@@ -735,9 +979,13 @@ async def health(request: Request):
         "status": "ok",
         "service": "universal-mcp-server",
         "mcp_endpoint": "/mcp",
-        "tools": ["generate_voiceover", "render_hyperframes",
+        "tools": ["generate_voiceover", "create_video_from_images",
+                  "render_hyperframes",
                   "transcribe_subtitles", "run_ffmpeg",
                   "generate_talking_avatar", "generate_body_movement"],
+        "bangla_tts": True,
+        "bangla_voices": ["bn-BD-NabanitaNeural", "bn-BD-PradeepNeural",
+                          "bn-IN-TanishaaNeural", "bn-IN-BashkarNeural"],
         "device": _device(),
         "sadtalker_installed": (SADTALKER_DIR / "inference.py").is_file(),
         "musetalk_installed": (MUSETALK_DIR / "scripts" / "inference.py").is_file(),

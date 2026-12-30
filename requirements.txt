@@ -4,8 +4,10 @@ uvicorn>=0.30
 starlette>=0.37
 python-multipart>=0.0.9
 
-# Kokoro TTS (generate_voiceover)
+# Kokoro TTS (generate_voiceover) + edge-tts for Bangla (bn-BD/bn-IN,
+# free Microsoft neural voices; Kokoro has no Bangla)
 kokoro>=0.9
+edge-tts>=7.0
 soundfile>=0.12
 numpy>=1.26
 

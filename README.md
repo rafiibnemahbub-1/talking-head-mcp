@@ -10,12 +10,13 @@ pinned: false
 
 # Universal Remote MCP Server
 
-One remote MCP endpoint wrapping six media tools, built with Python
+One remote MCP endpoint wrapping seven media tools, built with Python
 FastMCP (`stateless_http=True`, Streamable HTTP) on port **7860**:
 
 | Tool | What it does | Output |
 |---|---|---|
-| `generate_voiceover` | Kokoro TTS (text → speech) | `.wav` in `/files` |
+| `generate_voiceover` | Kokoro TTS + **Bangla** edge-tts (`bn-BD-NabanitaNeural`/`bn-BD-PradeepNeural`, auto-detected from Bangla text) | `.wav` in `/files` |
+| `create_video_from_images` | Images (`/files` upload or https URL) → Ken Burns zoom/pan, crossfade, burned Bangla captions, audio or Bangla voiceover text | `.mp4` in `/files` |
 | `render_hyperframes` | HyperFrames CLI renders an HTML composition | `.mp4` in `/files` |
 | `transcribe_subtitles` | OpenAI Whisper **base** transcription | text + `.srt` in `/files` |
 | `run_ffmpeg` | FFmpeg with an argument list (no shell) | any file in `/files` |

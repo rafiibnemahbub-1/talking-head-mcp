@@ -38,7 +38,8 @@ async def main() -> None:
             await session.initialize()
             tools = [t.name for t in (await session.list_tools()).tools]
             print("tools:", tools)
-            for expected in ("generate_voiceover", "render_hyperframes",
+            for expected in ("generate_voiceover", "create_video_from_images",
+                             "render_hyperframes",
                              "transcribe_subtitles", "run_ffmpeg",
                              "generate_talking_avatar",
                              "generate_body_movement"):

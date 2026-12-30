@@ -18,7 +18,7 @@ ENV PYTHONUNBUFFERED=1 \
 # espeak-ng (Kokoro phonemes), git (some pip packages), curl/ca-certs.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg espeak-ng git curl ca-certificates gnupg \
-        chromium fonts-liberation \
+        chromium fonts-liberation fonts-noto-core \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
